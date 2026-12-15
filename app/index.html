@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>로봇팔 조종</title>
+<style>
+  :root { --bg:#14171c; --panel:#1d2128; --line:#2c323c; --text:#e6e9ee; --dim:#8b93a1; --acc:#ff8a3d; --ok:#4cd07d; --bad:#ff5d5d; --ghost:#4fc3f7; }
+  * { box-sizing:border-box; }
+  body { margin:0; display:flex; height:100vh; background:var(--bg); color:var(--text); font:13px/1.4 system-ui, "Malgun Gothic", sans-serif; }
+  #view { flex:1; position:relative; min-width:0; }
+  #view canvas { display:block; }
+  #hud { position:absolute; left:12px; top:10px; color:var(--dim); pointer-events:none; }
+  #hud b { color:var(--text); }
+  #legend { position:absolute; left:12px; bottom:10px; color:var(--dim); font-size:12px; pointer-events:none; }
+  #legend span { display:inline-block; width:10px; height:10px; border-radius:2px; margin:0 4px 0 10px; vertical-align:-1px; }
+  aside { width:340px; background:var(--panel); border-left:1px solid var(--line); overflow-y:auto; padding:12px 14px; }
+  h2 { font-size:12px; text-transform:uppercase; letter-spacing:.08em; color:var(--dim); margin:16px 0 8px; font-weight:600; }
+  h2:first-child { margin-top:0; }
+  button { background:#2a303a; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:6px 10px; font:inherit; cursor:pointer; }
+  button:hover { background:#333a46; }
+  button.primary { background:var(--acc); border-color:var(--acc); color:#1a1a1a; font-weight:600; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .dot { width:9px; height:9px; border-radius:50%; background:var(--bad); display:inline-block; }
+  .dot.on { background:var(--ok); }
+  .joint { padding:8px 0; border-bottom:1px solid var(--line); }
+  .joint .top { display:flex; justify-content:space-between; }
+  .joint .val { font-variant-numeric:tabular-nums; color:var(--dim); }
+  .joint .val b { color:var(--text); }
+  .joint input[type=range] { width:100%; accent-color:var(--acc); }
+  .cal { display:none; gap:6px; align-items:center; color:var(--dim); font-size:12px; }
+  body.calib .cal { display:flex; }
+  .cal input[type=number] { width:56px; background:#14171c; color:var(--text); border:1px solid var(--line); border-radius:4px; padding:2px 4px; }
+  table.map { width:100%; border-collapse:collapse; font-size:12px; }
+  table.map td { padding:2px 0; color:var(--dim); }
+  table.map td:first-child { color:var(--text); white-space:nowrap; padding-right:10px; }
+  #log { background:#111418; border:1px solid var(--line); border-radius:6px; height:90px; overflow-y:auto; padding:6px; font:11px/1.35 Consolas, monospace; color:var(--dim); white-space:pre-wrap; }
+  label { cursor:pointer; }
+</style>
+</head>
+<body>
+<div id="view">
+  <div id="hud">
+    <div>시리얼 <span class="dot" id="serDot"></span> <b id="serText">연결 안 됨 (시뮬레이션)</b></div>
+    <div>패드 <span class="dot" id="padDot"></span> <b id="padText">없음 — 버튼을 아무거나 누르세요</b></div>
+    <div>모드 <b id="modeText">보통</b> · 목표와 실제 차이 <b id="lagText">0.0°</b></div>
+  </div>
+  <div id="legend"><span style="background:#3a3f4a"></span>실제 팔 (보드가 보고한 각도)<span style="background:var(--ghost);opacity:.6"></span>목표</div>
+</div>
+<aside>
+  <h2>연결</h2>
+  <div class="row">
+    <button class="primary" id="btnConnect">아두이노 연결</button>
+    <button id="btnHome">홈 (전부 90°)</button>
+  </div>
+  <div class="row" style="margin-top:8px">
+    <label>팔 최대 속도 <input type="range" id="speed" min="20" max="360" step="10" value="120" style="vertical-align:middle"> <b id="speedText">120</b>°/s</label>
+  </div>
+
+  <h2>관절 <label style="float:right;text-transform:none;letter-spacing:0;font-weight:400"><input type="checkbox" id="calibToggle"> 보정</label></h2>
+  <div id="joints"></div>
+
+  <h2>패드 조작 (XInput)</h2>
+  <table class="map">
+    <tr><td>왼쪽 스틱 ←→</td><td>베이스 회전</td></tr>
+    <tr><td>왼쪽 스틱 ↑↓</td><td>관절 1</td></tr>
+    <tr><td>오른쪽 스틱 ↑↓</td><td>관절 2</td></tr>
+    <tr><td>LB / RB · 십자 ↑↓</td><td>관절 3</td></tr>
+    <tr><td>오른쪽 스틱 ←→</td><td>관절 4 (손목 회전)</td></tr>
+    <tr><td>LT / RT</td><td>집게 열기 / 닫기</td></tr>
+    <tr><td>B</td><td>정밀 모드 (느리게) 켜기/끄기</td></tr>
+    <tr><td>A 길게 (1초)</td><td>홈 자세</td></tr>
+  </table>
+  <div class="row" style="margin-top:8px">
+    <label>스틱 감도 <input type="range" id="sens" min="20" max="180" step="5" value="90" style="vertical-align:middle"> <b id="sensText">90</b>°/s</label>
+  </div>
+
+  <h2>로그</h2>
+  <div id="log"></div>
+</aside>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+} }
+</script>
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+
+// ───────── 설정 ─────────
+const JOINTS = [
+  { name: '베이스 (yaw)',   pin: 3 },
+  { name: '관절 1 (pitch)', pin: 2 },
+  { name: '관절 2 (pitch)', pin: 9 },
+  { name: '관절 3 (pitch)', pin: 8 },
+  { name: '관절 4 (yaw)',   pin: 4 },
+  { name: '집게',           pin: 5 },
+];
+const N = JOINTS.length;
+const BAUD = 115200;
+// inv: 실제 팔과 맞춘 3D 회전 방향 (관절 2는 실제 팔에서 확인한 결과 반대)
+const DEFAULT_CFG = { min: Array(N).fill(0), max: Array(N).fill(180), inv: [false, false, true, false, false, false], speed: 120, sens: 90 };
+const CFG_KEY = 'armcfg-v2';
+const cfg = Object.assign(structuredClone(DEFAULT_CFG), JSON.parse(localStorage.getItem(CFG_KEY) || '{}'));
+const saveCfg = () => localStorage.setItem(CFG_KEY, JSON.stringify(cfg));
+
+const target = Array(N).fill(90);   // 우리가 원하는 각도
+const actual = Array(N).fill(90);   // 보드가 보고한 각도 (연결 전에는 시뮬레이션)
+const clampJ = (i, v) => Math.min(cfg.max[i], Math.max(cfg.min[i], v));
+
+const $ = id => document.getElementById(id);
+const logBox = $('log');
+function log(msg) {
+  const t = new Date().toLocaleTimeString();
+  logBox.textContent += `[${t}] ${msg}\n`;
+  logBox.scrollTop = logBox.scrollHeight;
+}
+
+// ───────── 3D 모델 ─────────
+const view = $('view');
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(devicePixelRatio);
+view.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x14171c);
+const camera = new THREE.PerspectiveCamera(45, 1, 1, 5000);
+camera.position.set(520, 430, 640);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.target.set(40, 180, 0);
+controls.update();
+scene.add(new THREE.HemisphereLight(0xdfe8ff, 0x202020, 1.6));
+const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+sun.position.set(300, 600, 400);
+scene.add(sun);
+const grid = new THREE.GridHelper(800, 32, 0x3a404c, 0x252a33);
+scene.add(grid);
+
+// 치수 (mm) — 상품 사진의 일반적인 6자유도 알루미늄 팔 비율
+const L1 = 105, L2 = 100, L3 = 60;
+
+function makeArm(ghost) {
+  const M = c => ghost
+    ? new THREE.MeshBasicMaterial({ color: 0x4fc3f7, transparent: true, opacity: 0.16, depthWrite: false })
+    : new THREE.MeshStandardMaterial({ color: c, metalness: 0.35, roughness: 0.55 });
+  const bracket = M(0x1a1b20), servo = M(0x3a3f4a), hubM = M(0xff8a3d), silver = M(0xc9cdd3), plateM = M(0x0e0f12);
+  const box = (p, w, h, d, m, x = 0, y = 0, z = 0) => {
+    const o = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), m); o.position.set(x, y, z); p.add(o); return o;
+  };
+  const hub = (p, y = 0) => {   // 피치 관절 축 (z축 방향 원통)
+    const o = new THREE.Mesh(new THREE.CylinderGeometry(9, 9, 54, 20), hubM);
+    o.rotation.x = Math.PI / 2; o.position.y = y; p.add(o);
+  };
+
+  const root = new THREE.Group();
+  if (!ghost) {
+    const plate = new THREE.Mesh(new THREE.CylinderGeometry(1, 1, 4, 48), plateM);
+    plate.scale.set(150, 1, 80); plate.position.set(80, 2, 0); root.add(plate);
+  }
+  box(root, 62, 50, 56, bracket, 0, 29, 0);                 // 베이스 서보 하우징
+
+  const j = [];
+  j[0] = new THREE.Group(); j[0].position.y = 56; root.add(j[0]);          // 베이스 yaw (y축)
+  const tt = new THREE.Mesh(new THREE.CylinderGeometry(34, 34, 6, 32), bracket); tt.position.y = 3; j[0].add(tt);
+  box(j[0], 40, 44, 4, bracket, 0, 28, 25);  box(j[0], 40, 44, 4, bracket, 0, 28, -25);
+  box(j[0], 40, 22, 40, servo, 0, 38, 0);
+
+  j[1] = new THREE.Group(); j[1].position.y = 50; j[0].add(j[1]);          // 관절 1 (z축)
+  hub(j[1]); box(j[1], 30, L1, 44, bracket, 0, L1 / 2, 0); box(j[1], 22, 40, 42, servo, 0, L1 - 22, 0);
+
+  j[2] = new THREE.Group(); j[2].position.y = L1; j[1].add(j[2]);          // 관절 2
+  hub(j[2]); box(j[2], 28, L2, 42, bracket, 0, L2 / 2, 0); box(j[2], 22, 40, 42, servo, 0, L2 - 22, 0);
+
+  j[3] = new THREE.Group(); j[3].position.y = L2; j[2].add(j[3]);          // 관절 3
+  hub(j[3]); box(j[3], 26, L3, 40, bracket, 0, L3 / 2, 0);
+
+  j[4] = new THREE.Group(); j[4].position.y = L3; j[3].add(j[4]);          // 관절 4 (손목 yaw, 링크 축)
+  box(j[4], 40, 26, 22, servo, 0, 13, 0);
+  box(j[4], 56, 8, 30, silver, 0, 30, 0);
+
+  const fingers = [-1, 1].map(s => {                                       // 집게 손가락 2개
+    const g = new THREE.Group(); g.position.set(s * 14, 34, 0); j[4].add(g);
+    box(g, 6, 70, 14, silver, 0, 35, 0);
+    box(g, 10, 8, 14, silver, -s * 4, 70, 0);
+    g.userData.side = s; return g;
+  });
+
+  root.userData.set = a => {
+    const r = i => THREE.MathUtils.degToRad((a[i] - 90) * (cfg.inv[i] ? -1 : 1));
+    j[0].rotation.y = r(0);
+    j[1].rotation.z = r(1); j[2].rotation.z = r(2); j[3].rotation.z = r(3);
+    j[4].rotation.y = r(4);
+    const open = THREE.MathUtils.degToRad(12) + r(5) * 0.35;               // 90° = 반쯤 열림
+    for (const f of fingers) f.rotation.z = -f.userData.side * open;
+  };
+  scene.add(root);
+  return root;
+}
+const realArm = makeArm(false);
+const ghostArm = makeArm(true);
+
+function resize() {
+  const w = view.clientWidth, h = view.clientHeight;
+  renderer.setSize(w, h); camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+// ───────── 관절 UI ─────────
+const ui = [];
+const jointsBox = $('joints');
+JOINTS.forEach((J, i) => {
+  const el = document.createElement('div');
+  el.className = 'joint';
+  el.innerHTML = `
+    <div class="top"><span>${J.name} <span style="color:var(--dim)">· 핀 ${J.pin}</span></span>
+      <span class="val">목표 <b>90.0</b>° · 실제 <span>90.0</span>°</span></div>
+    <input type="range" min="0" max="180" step="0.5" value="90">
+    <div class="cal">최소 <input type="number" min="0" max="180" value="${cfg.min[i]}">
+      최대 <input type="number" min="0" max="180" value="${cfg.max[i]}">
+      <label><input type="checkbox" ${cfg.inv[i] ? 'checked' : ''}> 3D 방향 반전</label></div>`;
+  jointsBox.appendChild(el);
+  const [slider] = el.querySelectorAll('input[type=range]');
+  const [mn, mx] = el.querySelectorAll('input[type=number]');
+  const inv = el.querySelector('input[type=checkbox]');
+  const [tv, av] = [el.querySelector('.val b'), el.querySelector('.val span')];
+  slider.addEventListener('input', () => { target[i] = clampJ(i, +slider.value); });
+  const onLimit = () => {
+    cfg.min[i] = Math.max(0, Math.min(+mn.value, 180));
+    cfg.max[i] = Math.max(cfg.min[i], Math.min(+mx.value, 180));
+    target[i] = clampJ(i, target[i]); saveCfg();
+  };
+  mn.addEventListener('change', onLimit); mx.addEventListener('change', onLimit);
+  inv.addEventListener('change', () => { cfg.inv[i] = inv.checked; saveCfg(); });
+  ui.push({ slider, tv, av });
+});
+$('calibToggle').addEventListener('change', e => document.body.classList.toggle('calib', e.target.checked));
+
+const speedEl = $('speed'), sensEl = $('sens');
+speedEl.value = cfg.speed; sensEl.value = cfg.sens;
+$('speedText').textContent = cfg.speed; $('sensText').textContent = cfg.sens;
+speedEl.addEventListener('input', () => {
+  cfg.speed = +speedEl.value; $('speedText').textContent = cfg.speed; saveCfg(); send(`V ${cfg.speed}`);
+});
+sensEl.addEventListener('input', () => { cfg.sens = +sensEl.value; $('sensText').textContent = cfg.sens; saveCfg(); });
+
+function home() { for (let i = 0; i < N; i++) target[i] = clampJ(i, 90); log('홈 자세'); }
+$('btnHome').addEventListener('click', home);
+
+// ───────── 시리얼 (Web Serial) ─────────
+let port = null, writer = null, ready = false, lastSent = '';
+const enc = new TextEncoder();
+
+function send(line) {
+  if (!writer || !ready) return;
+  writer.write(enc.encode(line + '\n')).catch(e => log('쓰기 실패: ' + e.message));
+}
+
+function setSerialStatus(text, on) {
+  $('serText').textContent = text; $('serDot').classList.toggle('on', on);
+  $('btnConnect').textContent = port ? '연결 끊기' : '아두이노 연결';
+}
+
+async function connect() {
+  if (!('serial' in navigator)) { log('이 브라우저는 Web Serial을 지원하지 않아요. Chrome이나 Edge로 여세요.'); return; }
+  try {
+    port = await navigator.serial.requestPort({ filters: [{ usbVendorId: 0x2341 }, { usbVendorId: 0x1a86 }] });
+    await port.open({ baudRate: BAUD });
+  } catch (e) { port = null; log('연결 취소/실패: ' + e.message); return; }
+  writer = port.writable.getWriter();
+  ready = false;
+  setSerialStatus('보드 재시작 대기…', false);
+  log('포트 열림, READY 대기');
+  readLoop();
+}
+
+let closing = false, loopDone = null;
+async function disconnect() {
+  if (closing || !port) return;
+  closing = true; ready = false;
+  try { await reader?.cancel(); } catch {}
+  await loopDone;
+  try { writer?.releaseLock(); } catch {}
+  try { await port.close(); } catch {}
+  port = writer = reader = null; closing = false;
+  setSerialStatus('연결 안 됨 (시뮬레이션)', false);
+  log('연결 끊김');
+}
+
+let reader = null;
+function readLoop() { loopDone = readLoopInner(); }
+async function readLoopInner() {
+  const dec = new TextDecoder();
+  let buf = '';
+  try {
+    reader = port.readable.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let k;
+      while ((k = buf.indexOf('\n')) >= 0) { onLine(buf.slice(0, k).trim()); buf = buf.slice(k + 1); }
+    }
+  } catch (e) { log('읽기 오류: ' + e.message); }
+  finally { try { reader?.releaseLock(); } catch {} }
+  if (!closing) setTimeout(disconnect);   // USB가 빠진 경우 등
+}
+
+function onLine(line) {
+  if (line === 'READY') {
+    ready = true; lastSent = '';
+    setSerialStatus('연결됨 (실제 팔 동기화)', true);
+    log('보드 준비 완료 — 모든 관절 90°');
+    for (let i = 0; i < N; i++) { actual[i] = 90; target[i] = clampJ(i, 90); }
+    send(`V ${cfg.speed}`);
+    return;
+  }
+  if (line[0] === 'P') {
+    const v = line.slice(1).trim().split(/\s+/).map(Number);
+    if (v.length === N && v.every(Number.isFinite)) v.forEach((x, i) => actual[i] = x / 10);
+    return;
+  }
+  if (line) log('보드: ' + line);
+}
+
+$('btnConnect').addEventListener('click', () => port ? disconnect() : connect());
+navigator.serial?.addEventListener('disconnect', e => { if (e.target === port) { log('USB 분리됨'); disconnect(); } });
+
+// ───────── 게임패드 (XInput → 표준 매핑) ─────────
+let precision = false, prevButtons = [], aHeldSince = 0;
+const DEAD = 0.15;
+const dz = v => Math.abs(v) < DEAD ? 0 : (v - Math.sign(v) * DEAD) / (1 - DEAD);
+addEventListener('gamepadconnected', e => log('패드 연결: ' + e.gamepad.id));
+addEventListener('gamepaddisconnected', () => log('패드 분리'));
+
+function readPad(dt) {
+  const pad = [...navigator.getGamepads()].find(p => p && p.connected);
+  $('padDot').classList.toggle('on', !!pad);
+  $('padText').textContent = pad ? pad.id.replace(/\s*\(.*\)\s*/, '') || '연결됨' : '없음 — 버튼을 아무거나 누르세요';
+  if (!pad) return;
+  const ax = pad.axes, b = pad.buttons.map(x => x.value);
+  const pressed = i => b[i] > 0.5 && !(prevButtons[i] > 0.5);
+  const rate = cfg.sens * (precision ? 0.3 : 1) * dt;
+  const add = (i, v) => { if (v) target[i] = clampJ(i, target[i] + v * rate); };
+
+  add(0, -dz(ax[0]));                         // 베이스
+  add(1, -dz(ax[1]));                         // 관절 1
+  add(2, -dz(ax[3]));                         // 관절 2
+  add(3, (b[5] > 0.5) - (b[4] > 0.5) + (b[12] > 0.5) - (b[13] > 0.5)); // 관절 3
+  add(4, dz(ax[2]));                          // 관절 4
+  add(5, (b[6] || 0) - (b[7] || 0));          // 집게: LT 열기, RT 닫기
+
+  if (pressed(1)) { precision = !precision; $('modeText').textContent = precision ? '정밀 (30%)' : '보통'; }
+  if (b[0] > 0.5) {
+    if (!aHeldSince) aHeldSince = performance.now();
+    else if (aHeldSince > 0 && performance.now() - aHeldSince > 1000) { home(); aHeldSince = -1; }
+  } else aHeldSince = 0;
+  prevButtons = b;
+}
+
+// ───────── 메인 루프 ─────────
+let last = performance.now(), lastTx = 0;
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  readPad(dt);
+
+  if (ready) {
+    // 30Hz로, 바뀌었을 때만 목표 전송 (0.1° 단위)
+    if (now - lastTx > 33) {
+      const line = 'S ' + target.map(v => Math.round(v * 10)).join(' ');
+      if (line !== lastSent) { send(line); lastSent = line; }
+      lastTx = now;
+    }
+  } else {
+    // 연결 전: 펌웨어와 같은 속도 제한으로 시뮬레이션
+    const step = cfg.speed * dt;
+    for (let i = 0; i < N; i++) {
+      const d = target[i] - actual[i];
+      actual[i] = Math.abs(d) <= step ? target[i] : actual[i] + Math.sign(d) * step;
+    }
+  }
+
+  let lag = 0;
+  for (let i = 0; i < N; i++) {
+    const u = ui[i];
+    if (document.activeElement !== u.slider) u.slider.value = target[i];
+    u.tv.textContent = target[i].toFixed(1);
+    u.av.textContent = actual[i].toFixed(1);
+    lag = Math.max(lag, Math.abs(target[i] - actual[i]));
+  }
+  $('lagText').textContent = lag.toFixed(1) + '°';
+
+  realArm.userData.set(actual);
+  ghostArm.userData.set(target);
+  ghostArm.visible = lag > 0.5;
+  controls.update();
+  renderer.render(scene, camera);
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+log('준비됨. "아두이노 연결"을 누르면 실제 팔과 동기화돼요.');
+</script>
+</body>
+</html>
